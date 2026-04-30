@@ -1,0 +1,189 @@
+app.py
+
+YT Insight - Single File Streamlit App
+
+Run: streamlit run app.py
+
+import streamlit as st import re import os import io import requests import pandas as pd from datetime import datetime from collections import Counter
+
+from googleapiclient.discovery import build from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer from wordcloud import WordCloud from fpdf import FPDF import plotly.express as px from youtube_transcript_api import YouTubeTranscriptApi
+
+Optional imports
+
+try: import yt_dlp except: yt_dlp = None
+
+try: import google.generativeai as genai except: genai = None
+
+---------------- CONFIG ----------------
+
+st.set_page_config(page_title="YT Insight", layout="wide")
+
+---------------- RATE LIMIT ----------------
+
+def check_rate_limit(): if "requests" not in st.session_state: st.session_state.requests = []
+
+now = datetime.now()
+st.session_state.requests = [t for t in st.session_state.requests if (now - t).seconds < 3600]
+
+if len(st.session_state.requests) >= 5:
+    st.error("Rate limit exceeded (5/hour)")
+    st.stop()
+
+st.session_state.requests.append(now)
+
+---------------- HELPERS ----------------
+
+def extract_video_id(url): regex = r"(?:v=|youtu.be/)([\w-]+)" match = re.search(regex, url) return match.group(1) if match else None
+
+---------------- API ----------------
+
+@st.cache_data(ttl=3600) def get_video_data(video_id): api_key = st.secrets.get("AIzaSyCK-0t1-8R_PRsCIpwp_fCIPxYgKv6BfQ8", "") youtube = build("youtube", "v3", developerKey=AIzaSyCK-0t1-8R_PRsCIpwp_fCIPxYgKv6BfQ8)
+
+request = youtube.videos().list(
+    part="snippet,statistics,contentDetails",
+    id=video_id
+)
+response = request.execute()
+
+if not response["items"]:
+    return None
+
+item = response["items"][0]
+
+return {
+    "title": item["snippet"]["title"],
+    "channel": item["snippet"]["channelTitle"],
+    "date": item["snippet"]["publishedAt"],
+    "tags": item["snippet"].get("tags", []),
+    "thumbnail": item["snippet"]["thumbnails"]["high"]["url"],
+    "views": int(item["statistics"].get("viewCount", 0)),
+    "likes": int(item["statistics"].get("likeCount", 0)),
+    "comments": int(item["statistics"].get("commentCount", 0)),
+    "duration": item["contentDetails"]["duration"]
+}
+
+@st.cache_data(ttl=3600) def get_comments(video_id, max_results=200): api_key = st.secrets.get("AIzaSyCK-0t1-8R_PRsCIpwp_fCIPxYgKv6BfQ8", "") youtube = build("youtube", "v3", developerKey=AIzaSyCK-0t1-8R_PRsCIpwp_fCIPxYgKv6BfQ8)
+
+comments = []
+request = youtube.commentThreads().list(
+    part="snippet",
+    videoId=video_id,
+    maxResults=100,
+    textFormat="plainText"
+)
+
+while request and len(comments) < max_results:
+    response = request.execute()
+    for item in response["items"]:
+        text = item["snippet"]["topLevelComment"]["snippet"]["textDisplay"]
+        comments.append(text)
+    request = youtube.commentThreads().list_next(request, response)
+
+return comments
+
+---------------- NLP ----------------
+
+def sentiment_analysis(comments): analyzer = SentimentIntensityAnalyzer() scores = [analyzer.polarity_scores(c)["compound"] for c in comments]
+
+pos = sum(1 for s in scores if s > 0.05)
+neg = sum(1 for s in scores if s < -0.05)
+neu = len(scores) - pos - neg
+
+return {"Positive": pos, "Negative": neg, "Neutral": neu}
+
+def keyword_extraction(comments): text = " ".join(comments) words = re.findall(r"\w+", text.lower()) common = Counter(words).most_common(20) return dict(common)
+
+def generate_wordcloud(comments): text = " ".join(comments) wc = WordCloud(width=800, height=400).generate(text) img = io.BytesIO() wc.to_image().save(img, format="PNG") return img
+
+---------------- GEMINI ----------------
+
+def gemini_summary(text): key = st.secrets.get("AIzaSyAlxQOAJ8TGp2i8PKz4azEMOqK5Eeb7pto", "") if not key or not genai: return "No Gemini key"
+
+genai.configure(api_key=AIzaSyAlxQOAJ8TGp2i8PKz4azEMOqK5Eeb7pto)
+model = genai.GenerativeModel("gemini-pro")
+response = model.generate_content(text[:3000])
+return response.text
+
+---------------- PDF ----------------
+
+def create_pdf(data, sentiment, summary): pdf = FPDF() pdf.add_page()
+
+pdf.set_font("Arial", size=12)
+pdf.cell(200, 10, txt=data["title"], ln=True)
+pdf.cell(200, 10, txt=f"Channel: {data['channel']}", ln=True)
+
+pdf.cell(200, 10, txt=f"Views: {data['views']}", ln=True)
+pdf.cell(200, 10, txt=f"Likes: {data['likes']}", ln=True)
+
+pdf.ln(10)
+pdf.multi_cell(0, 10, summary)
+
+return pdf.output(dest="S").encode("latin-1")
+
+---------------- UI ----------------
+
+st.title("📊 YT Insight")
+
+st.markdown("Only public data. Respects YouTube ToS")
+
+url = st.text_input("Paste YouTube URL")
+
+if url: check_rate_limit()
+
+video_id = extract_video_id(url)
+
+if not video_id:
+    st.error("Invalid URL")
+    st.stop()
+
+with st.spinner("Fetching data..."):
+    data = get_video_data(video_id)
+
+if not data:
+    st.error("Video not found")
+    st.stop()
+
+tabs = st.tabs(["Overview", "Comments", "SEO", "PDF"])
+
+# -------- OVERVIEW --------
+with tabs[0]:
+    st.image(data["thumbnail"])
+    st.write(data)
+
+    engagement = (data["likes"] + data["comments"]) / max(data["views"],1) * 100
+    st.metric("Engagement Rate", f"{engagement:.2f}%")
+
+# -------- COMMENTS --------
+with tabs[1]:
+    comments = get_comments(video_id, 200)
+
+    st.write(f"Total comments fetched: {len(comments)}")
+
+    sentiment = sentiment_analysis(comments)
+
+    fig = px.pie(values=list(sentiment.values()), names=list(sentiment.keys()))
+    st.plotly_chart(fig)
+
+    wc_img = generate_wordcloud(comments)
+    st.image(wc_img)
+
+    summary = gemini_summary(" ".join(comments[:50]))
+    st.write(summary)
+
+# -------- SEO --------
+with tabs[2]:
+    st.write("SEO Analysis")
+    st.write(f"Title length: {len(data['title'])}")
+    st.write(f"Tags count: {len(data['tags'])}")
+
+# -------- PDF --------
+with tabs[3]:
+    pdf_bytes = create_pdf(data, sentiment, summary)
+
+    st.download_button(
+        "Download PDF",
+        pdf_bytes,
+        file_name=f"{data['channel']}-{data['title']}.pdf"
+    )
+
+
